@@ -364,13 +364,17 @@ function renderSyncBox(){const n=$("notice");n.innerHTML="";n.className="notice"
  if(cloud.state==="error"){n.classList.add("warn");msg.textContent="同期の準備に失敗しました。通信状態を確認して、再読み込みしてください。";return}
  if(!cloud.user){msg.textContent="ふたりで記録を共有するには、Googleアカウントでログインしてください。（ログインしなくても、この端末には保存できます）";btn("Googleでログイン",cloudLogin,"primary");return}
  if(cloud.denied){n.classList.add("warn");msg.textContent="「"+(cloud.user.email||"")+"」は同期が許可されていません。許可したアカウントでログインし直してください。";btn("ログアウト",cloudLogout);return}
+ if(!cloud.on&&(cloud.slow||cloud.lastErr)){n.classList.add("warn");msg.textContent="クラウドにつながりません"+(cloud.lastErr?"（"+cloud.lastErr+"）":"")+"。通信状態を確認するか、「別の方法で接続」を試してください。"+(cloud.safe?"（別の方法で接続中です）":"");
+  if(!cloud.safe)btn("別の方法で接続",()=>{try{localStorage.setItem("tabilog-safe","1")}catch{}location.reload()},"primary");else btn("再読み込み",()=>location.reload(),"primary");
+  btn("ログアウト",cloudLogout);return}
  n.classList.add("sync");msg.textContent=cloud.on?"☁ 同期中（"+(myName()||cloud.user.email)+"）：ふたりの記録が自動で共有されます。":"☁ 同期を開始しています…";btn("ログアウト",cloudLogout)}
 async function initCloud(){if(!FIREBASE_CONFIG){renderSyncBox();return}
  cloud.state="loading";renderSyncBox();
  try{const base="https://www.gstatic.com/firebasejs/"+FB_VER+"/";
   const [appM,A,F]=await Promise.all([import(base+"firebase-app.js"),import(base+"firebase-auth.js"),import(base+"firebase-firestore.js")]);
   const app=appM.initializeApp(FIREBASE_CONFIG);cloud.A=A;cloud.F=F;cloud.auth=A.getAuth(app);
-  try{cloud.db=F.initializeFirestore(app,{localCache:F.persistentLocalCache({tabManager:F.persistentMultipleTabManager()})})}catch(e){cloud.db=F.getFirestore(app)}
+  cloud.safe=(()=>{try{return localStorage.getItem("tabilog-safe")==="1"}catch{return false}})();
+  try{cloud.db=cloud.safe?F.initializeFirestore(app,{localCache:F.memoryLocalCache(),experimentalForceLongPolling:true}):F.initializeFirestore(app,{localCache:F.persistentLocalCache({tabManager:F.persistentMultipleTabManager()})})}catch(e){console.error(e);cloud.db=F.getFirestore(app)}
   try{await A.getRedirectResult(cloud.auth)}catch(e){status("ログインできませんでした："+fbErrText(e),"err")}
   cloud.state="";
   A.onAuthStateChanged(cloud.auth,u=>{cloud.user=u;cloud.denied=false;if(u)startSync();else stopSync();renderSyncBox()});
@@ -378,8 +382,8 @@ async function initCloud(){if(!FIREBASE_CONFIG){renderSyncBox();return}
 async function cloudLogin(){const A=cloud.A;const prov=new A.GoogleAuthProvider();prov.setCustomParameters({prompt:"select_account"});
  try{await A.signInWithPopup(cloud.auth,prov)}catch(e){if((e.code||"").includes("popup-blocked")){try{await A.signInWithRedirect(cloud.auth,prov);return}catch(e2){e=e2}}console.error(e);status("ログインできませんでした："+fbErrText(e),"err")}}
 async function cloudLogout(){try{await cloud.A.signOut(cloud.auth)}catch(e){}status("ログアウトしました。この端末には記録が残っています。","ok")}
-function stopSync(){cloud.unsub.forEach(f=>{try{f()}catch{}});cloud.unsub=[];cloud.on=false;cloud.namesFixed=false}
-function startSync(){stopSync();const F=cloud.F;cloud.root=F.doc(cloud.db,"tabilog","shared");cloud.col=F.collection(cloud.root,"trips");
+function stopSync(){clearTimeout(cloud.slowTimer);cloud.unsub.forEach(f=>{try{f()}catch{}});cloud.unsub=[];cloud.on=false;cloud.namesFixed=false}
+function startSync(){stopSync();cloud.slow=false;cloud.lastErr="";clearTimeout(cloud.slowTimer);cloud.slowTimer=setTimeout(()=>{if(!cloud.on&&cloud.user){cloud.slow=true;renderSyncBox()}},12000);const F=cloud.F;cloud.root=F.doc(cloud.db,"tabilog","shared");cloud.col=F.collection(cloud.root,"trips");
  const mergedKey="tabilog-merged-"+cloud.user.uid;const localAtStart=[...trips];let merged=false;try{merged=!!localStorage.getItem(mergedKey)}catch{}
  cloud.unsub.push(F.onSnapshot(cloud.col,{includeMetadataChanges:false},snap=>{
   const fromCloud=snap.docs.map(d=>{const x=d.data();const t={...x,id:d.id};if(x.updatedAt?.toMillis)t.updatedAt=x.updatedAt.toMillis();return t});
@@ -388,9 +392,9 @@ function startSync(){stopSync();const F=cloud.F;cloud.root=F.doc(cloud.db,"tabil
   if(!merged){merged=true;try{localStorage.setItem(mergedKey,"1")}catch{}
    const localOnly=localAtStart.filter(t=>!cloud.cloudIds.has(t.id));
    if(localOnly.length){cloudApply({set:localOnly}).then(()=>status("この端末の記録"+localOnly.length+"件をクラウドに追加しました。","ok")).catch(e=>status("クラウドへの追加に失敗しました："+fbErrText(e),"err"));fromCloud.push(...localOnly)}}
-  trips=fromCloud;cloud.on=true;
+  trips=fromCloud;cloud.on=true;cloud.slow=false;cloud.lastErr="";clearTimeout(cloud.slowTimer);
   if(!cloud.namesFixed){cloud.namesFixed=true;const me=myEmail(),old=oldName(),nm=nameOf(me);const mine=fromCloud.filter(t=>!t.createdByEmail&&t.createdBy&&(t.createdBy===old||t.createdBy===nm));if(mine.length&&nm){mine.forEach(t=>{t.createdByEmail=me;t.createdBy=nm});cloudApply({set:mine}).catch(()=>{})}}cloud.denied=false;persistLocal();refreshAll();drawMap();renderSyncBox();
- },err=>{console.error(err);if((err.code||"").includes("permission-denied")){cloud.denied=true;cloud.on=false;renderSyncBox()}else status("同期でエラーが発生しました："+fbErrText(err),"err")}));
+ },err=>{console.error(err);if((err.code||"").includes("permission-denied")){cloud.denied=true;cloud.on=false;renderSyncBox()}else{cloud.lastErr=fbErrText(err);renderSyncBox();status("同期でエラーが発生しました："+cloud.lastErr,"err")}}));
  cloud.unsub.push(F.onSnapshot(cloud.root,d=>{const data=d.data()||{};const tl=data.tagList;if(Array.isArray(tl)){const sel=selectedTags();tagList=mergeTags([...tagList,...tl]);renderTags(sel);persistLocal()}
   if(d.metadata?.fromCache)return;
   cloud.sharedKey=data.mapsKey||"";const local=getGKey();
